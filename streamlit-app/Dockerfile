@@ -4,23 +4,24 @@ WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends curl apache2-utils tini && rm -rf /var/lib/apt/lists/*
 
-COPY . /app/
+RUN groupadd -g 10001 analyzer_group \
+ && useradd -m -u 10001 -g analyzer_group analyzer_user
 
-RUN pip3 install -r requirements.txt
+COPY requirements.txt /app/
+RUN pip3 install --no-cache-dir -r requirements.txt
+
+COPY --chown=analyzer_user:analyzer_group . /app/
 
 ENV STREAMLIT_LOGGER_LEVEL=info
 ENV PYTHONUNBUFFERED=1
 
-RUN mkdir -p /app/logs
+RUN mkdir -p /app/logs && chown analyzer_user:analyzer_group /app /app/logs
 VOLUME ["/app/logs"]
 
 EXPOSE 8501
 
 HEALTHCHECK --interval=30s --timeout=30s --start-period=10s --retries=3 CMD ["curl", "--fail", "http://localhost:8501/_stcore/health"]
 
-RUN groupadd -g 10001 analyzer_group
-RUN useradd -r -u 10001 -g analyzer_group analyzer_user
-RUN chown -R analyzer_user:analyzer_group /app
 USER analyzer_user
 
 ENTRYPOINT ["tini", "-g", "--"]

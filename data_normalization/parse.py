@@ -12,7 +12,7 @@ from lxml import etree
 from lxml.etree import _Element  # type: ignore
 from gliner2 import GLiNER2
 
-
+from data_normalization.affiliation_resolver import resolve_articles
 from data_normalization.models import (
     COUNTRIES,
     ArticleIds,
@@ -47,6 +47,8 @@ parser.add_argument(
 args = parser.parse_args()
 
 
+BATCH_SIZE = 100  # OpenAlex's PMID limit per request
+
 # Initialize gliner
 extractor = GLiNER2.from_pretrained("fastino/gliner2-base-v1")
 schema = extractor.create_schema().entities(
@@ -74,7 +76,7 @@ def get_required_text(element: _Element, xpath: str) -> str:
 
 
 @lru_cache(maxsize=100000)
-def get_affiliation_info(text: str | None) -> dict[str, str | None]:
+def get_affiliation_info_gliner(text: str | None) -> dict[str, str | None]:
     results: dict[str, str | None] = {
         "institution": None,
         "department": None,
@@ -112,13 +114,11 @@ def parse_author_name(author: _Element) -> str:
     return get_required_text(author, ".//CollectiveName")
 
 
-def parse_authors(authors: list[_Element]) -> list[Author]:
+def parse_authors(authors: list[_Element], resolved: list[dict]) -> list[Author]:
     author_list: list[Author] = []
-    for author in authors:
-        name = parse_author_name(author)
-        text = author.findtext(".//Affiliation")
-        affiliation = get_affiliation_info(text)
-        author_list.append(Author(name=name, affiliation_text=text, **affiliation))
+    for author, result in zip(authors, resolved):
+        primary = result["affiliations"][0] if result["affiliations"] else {}
+        author_list.append(Author(name=parse_author_name(author), **primary))
     return author_list
 
 
@@ -202,7 +202,7 @@ def parse_keyword_list(keywords: list[_Element]) -> list[str]:
     return keyword_list
 
 
-def parse_article(article: _Element, csvfile: TextIOWrapper | None) -> Article:
+def parse_article(article, csvfile, authors: list[Author]) -> Article:
     pmid = get_required_text(article, ".//PMID")
     title = get_required_text(article, ".//ArticleTitle")
 
@@ -210,8 +210,6 @@ def parse_article(article: _Element, csvfile: TextIOWrapper | None) -> Article:
     pub_month = article.findtext(".//Journal//Month")
 
     journal = get_required_text(article, ".//Journal//Title")
-
-    authors = parse_authors(article.findall(".//Author"))
 
     mesh_terms = parse_mesh_terms(
         article.findall(".//MeshHeadingList/MeshHeading/DescriptorName")
@@ -269,6 +267,22 @@ def parse_article(article: _Element, csvfile: TextIOWrapper | None) -> Article:
     )
 
 
+def write_batch(articles: list[_Element], jsonl_file, csvfile) -> None:
+    authors = [a.findall(".//AuthorList/Author[@ValidYN='Y']") for a in articles]
+    resolved = resolve_articles(
+        [(get_required_text(a, ".//PMID"), au) for a, au in zip(articles, authors)],
+        ner=get_affiliation_info_gliner,
+    )
+    for article, article_authors, article_resolved in zip(articles, authors, resolved):
+        parsed = parse_article(
+            article, csvfile, parse_authors(article_authors, article_resolved)
+        )
+        jsonl_file.write(json.dumps(parsed.model_dump()) + "\n")
+        article.clear()
+        while article.getprevious() is not None:
+            del article.getparent()[0]
+
+
 def main():
     # Gather args and file path for reading
     file_path = Path(args.file_path)
@@ -312,15 +326,16 @@ def main():
     try:
         with open(f"{output_file_string}.jsonl", "a") as jsonl_file:
             with open(file_path, "rb") as xml_file:
+                batch: list[_Element] = []
                 for _, article in etree.iterparse(
                     xml_file, tag="PubmedArticle", recover=True
                 ):
-                    parsed_article = parse_article(article, csvfile)
-                    jsonl_file.write(json.dumps(parsed_article.model_dump()))
-                    jsonl_file.write("\n")
-                    article.clear()
-                    while article.getprevious() is not None:
-                        del article.getparent()[0]
+                    batch.append(article)
+                    if len(batch) == BATCH_SIZE:
+                        write_batch(batch, jsonl_file, csvfile)
+                        batch = []
+                if batch:
+                    write_batch(batch, jsonl_file, csvfile)
     except etree.XMLSyntaxError as e:
         raise RuntimeError(f"Invalid XML in {file_path} at line {e.position[0]}") from e
     finally:
